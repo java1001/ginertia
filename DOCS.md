@@ -1146,6 +1146,17 @@ hub := realtime.New(realtime.Config{
 		}
 		return false
 	},
+	// Caps streams per client. Set it: without it one client can use every slot.
+	ConnectionKey: func(r *http.Request) string {
+		c, ok := realtime.GinContext(r)
+		if !ok {
+			return r.RemoteAddr
+		}
+		if user, ok := currentUser(c); ok {
+			return "user:" + strconv.Itoa(user.ID)
+		}
+		return "ip:" + c.ClientIP() // not r.RemoteAddr: it includes the port, so every connection would be a new key
+	},
 })
 defer hub.Close()
 
@@ -1154,6 +1165,15 @@ r.GET("/realtime/ws", hub.WebSocket())  // WebSocket
 ```
 
 Register these routes after your session/auth middleware so `Authorize` can see the user. They may sit behind `inertia.Middleware()` and `ginertia.CSRF(...)`: both are GET requests, and the middleware never consumes flash data on stream requests (`ginertia.IsStream`).
+
+Rules for `Authorize`:
+
+- **Look access up each time** (session store, database). Values that middleware put in the context with `c.Set` are fixed when the connection opens, so `c.Get("user")` alone never notices a ban or a removed member, not even with `ReauthorizeInterval`.
+- **Read only.** `GinContext` returns a copy of the request's context (`gin.Context.Copy`): read values from it, don't write a response.
+- **It may run concurrently** and outside the handler goroutine (WebSocket joins): make it safe for concurrent use.
+- **A panic counts as "refused"** and is reported to `OnError` with a stack trace. Set `OnError` to log it; the default ignores it.
+
+`ConnectionKey` returning `""` means "no cap for this client". Behind a proxy, configure `r.SetTrustedProxies(...)` or `c.ClientIP()` is the proxy's address (or, with Gin's default of trusting every proxy, whatever the client claims).
 
 `Config`:
 
@@ -1166,7 +1186,7 @@ Register these routes after your session/auth middleware so `Authorize` can see 
 | `Heartbeat time.Duration` | 25s | SSE comment / WebSocket ping interval (keeps proxies from closing idle streams) |
 | `WriteTimeout time.Duration` | 10s | Per WebSocket write/ping, and per broker publish |
 | `OriginPatterns []string` | none | Extra origins (host patterns, `*.example.com`) allowed to open WebSockets. Same-origin only by default |
-| `OnError func(error)` | ignore | Broker and encoding errors |
+| `OnError func(error)` | ignore | Broker errors, encoding errors and panics in `Authorize` |
 | `MaxConnections int` | 10000 | Open connections on this instance; beyond it new clients get 503. Negative = unlimited |
 | `ConnectionKey func(r) string` | nil | Identifies a client for the per-client cap: the user ID from the session (best) or the IP |
 | `MaxConnectionsPerKey int` | 10 (when `ConnectionKey` is set) | Connections per client; beyond it 429. Stops one account or IP from exhausting the server |
@@ -1186,7 +1206,9 @@ hub.Send(realtime.Event{Channel: "users", Name: "user.created", Data: dto, Reloa
 
 - Publishing never blocks on slow clients and is safe from any goroutine.
 - Payloads reach the browser as JSON, like props: never put secrets in them, and prefer `Reload` (the client then fetches through your handler, which applies authorization and DTO mapping).
-- Errors: `ErrInvalidChannel`, `ErrClosed`, or the broker's error.
+- The payload is JSON-encoded before `Publish` returns, so changing the value afterwards is safe and never reaches clients.
+- **The hub stores nothing.** A client that is offline, reconnecting or not subscribed yet misses the event. Save first, publish second, and reload the prop after a (re)connect (§20.11).
+- Errors: `ErrInvalidChannel`, `ErrClosed`, an error if the payload can't be encoded, or the broker's error.
 
 Typical handler:
 
@@ -1248,9 +1270,24 @@ Returned object: `on(event, fn)` (`'*'` for all; returns an unsubscribe function
 Behavior:
 - Reload events arriving within `debounce` ms are merged: `Reload("users","users")` + `Reload("users","stats")` → one `router.reload({ only: ['users','stats'] })`.
 - `reset` is applied only to props that are being reloaded. A full reload (`Reload(channel)` with no props, or after a reconnect) reloads everything first and then resets the `reset` props in a second request, because Inertia sends `reset` keys as `only` keys.
+- `join` / `leave` on SSE reopen the stream with the new channel list. Events published in that gap are not delivered, so the client reloads the page props once the new stream is open (unless `reloadOnReconnect: false`). WebSocket joins in-band, without a gap.
+- Without `router` the client never reloads anything: handle missed events yourself with `onStatus` (§20.11).
 - SSE reconnects natively (2s retry). WebSocket reconnects with exponential backoff (0.5s → 15s, jittered).
 - A refused SSE subscription (403/400/429/503: EventSource gives up on non-200) calls `onError` and is retried slowly (5s → 60s).
 - A WebSocket closed with 1008 (policy: no channel allowed, revoked, flooding) is not reconnected; `onError` is called. A WebSocket is only opened once there is at least one channel.
+
+**Svelte: don't read a prop directly inside the `$effect` that opens the stream.** Every reload replaces the props, so the effect would run again, reopen the stream, reload, and loop. Go through `$derived`, which only changes when the value does:
+
+```svelte
+let { roomId } = $props()
+const channel = $derived(`room.${roomId}`)
+$effect(() => {
+  const rt = connectRealtime({ router, channels: [channel] })
+  return () => rt.close()
+})
+```
+
+React has the same trap with objects in the `useEffect` dependency list: depend on the id, not on the object.
 
 ### 18.4 Choosing a transport
 
@@ -1263,11 +1300,11 @@ Behavior:
 | Connections per browser | 6 per host on HTTP/1.1 (use HTTP/2) | no limit |
 | Recommended for | reload signals, dashboards, notifications | many channels per page, frequent events |
 
-Both use the same hub, authorization and broker; you can mount both at once.
+Both use the same hub, authorization and broker; you can mount both at once. For chat: SSE when a page shows one room, WebSocket when a page follows many rooms or switches between them. Messages are **sent** with a normal Inertia request in both cases; the WebSocket only accepts subscribe / unsubscribe.
 
 ### 18.5 WebSocket details
 
-- **Origin check:** only same-origin browser connections are accepted (the `Origin` host must equal the request `Host`), blocking cross-site WebSocket hijacking. Behind a reverse proxy keep the `Host` header, or list your public origin in `OriginPatterns`.
+- **Origin check:** only same-origin browser connections are accepted (the `Origin` host must equal the request `Host`), blocking cross-site WebSocket hijacking. Behind a reverse proxy keep the `Host` header, or list your public origin in `OriginPatterns`. The check runs before `Authorize` and before a connection slot is taken.
 - **Initial channels and caps** are checked before the upgrade: 403 refused channel, 429 `MaxConnectionsPerKey`, 503 `MaxConnections`. More channels can be joined later with messages; a connection with no channel after `JoinTimeout` is closed (1008).
 - **Abuse limits:** client messages max 4 KB and 60 per 10 s; 10 refused subscribes close the connection (1008). `Authorize` therefore runs at most ~10 times per connection for refused channels.
 - **Client → server** (max 4 KB per message; messages only manage subscriptions; send data to the server with normal Inertia requests, where CSRF and validation apply):
@@ -1282,6 +1319,7 @@ Both use the same hub, authorization and broker; you can mount both at once.
 ### 18.6 SSE details
 
 - `GET /realtime/sse?channel=a&channel=b` (or `?channels=a,b`); 400 without channels or with an invalid name, 403 if `Authorize` refuses any channel or the `Origin` is foreign (same rule and `OriginPatterns` as WebSocket), 429 / 503 over the connection caps.
+- A request without `Origin` that the browser marks as coming from another site (`Sec-Fetch-Site: cross-site` or `same-site`, e.g. `<img src="/realtime/sse?...">`) gets 403, so foreign pages can't use up a visitor's connections.
 - Every write has a deadline (`WriteTimeout`): a client that stops reading is dropped within seconds instead of pinning a goroutine and socket buffers.
 - Each event is encoded once (`data: {...}\n\n`) and the same bytes go to every stream.
 - Each event is one message whose `data:` line is the JSON-encoded `Event` (`{"channel","event","data","reload"}`); `: ping` comments every `Heartbeat`.
@@ -1355,6 +1393,8 @@ for {
 }
 ```
 
+`ev.Data` is the value passed to `Publish` itself, not a copy (with a broker: the decoded JSON). Encode it right away, or don't change it after publishing.
+
 `hub.Stats()` returns open connections and subscribers per channel (useful for metrics).
 
 ### 18.9 Deployment
@@ -1400,13 +1440,26 @@ Measured with `_bench/realtime` (server pinned to 1 core of a 2 vCPU VM, load cl
 - Each connection holds 2 goroutines and one file descriptor: raise `ulimit -n` above your peak connections.
 - The real cost of `Reload` is the partial reloads it triggers (one HTTP request per open page). Group changes (the client merges events within 50 ms) and avoid publishing on hot loops.
 
+Chat workload, measured with `_bench/chat`: each message is a `POST` that publishes to its room, and latency runs from the start of the POST to arrival at each member. Server on 1 core (2.1 GHz), client on another core of the same machine, so add your network latency. No message was lost in these runs.
+
+| Scenario | SSE p50 / p99 | WebSocket p50 / p99 | CPU SSE / WebSocket |
+|---|---|---|---|
+| 500 rooms × 2 users, 500 msg/s | 0.28 / 0.47 ms | 0.30 / 0.53 ms | 9% / 10% |
+| 50 rooms × 20 users, 200 msg/s | 0.48 / 0.85 ms | 0.52 / 1.2 ms | 10% / 12% |
+| 10 rooms × 100 users, 100 msg/s | 1.1 / 2.6 ms | 1.2 / 3.3 ms | 15% / 18% |
+| 1 room × 1000 users, 20 msg/s | 8 / 17 ms | 10 / 29 ms | 26% / 32% |
+| 250 rooms × 20 users, 200 msg/s | 0.47 / 0.84 ms | 0.54 / 0.94 ms | 10% / 12% |
+
+With rooms of 20, one core delivered 40,000 messages/s at p99 14–21 ms and 80,000/s at p99 100–120 ms. At 120,000/s WebSocket clients started to fall behind and were disconnected.
+
 ### 18.11 Security notes
 
-- `Authorize` runs when a channel is joined, and again every `ReauthorizeInterval` if set. Navigating away from the page (or logout, which redirects) closes the connection. To cut off a user immediately (ban, password change, logout on all devices), call `hub.Disconnect(match)`; the client reconnects and `Authorize` refuses it. Avoid secrets in event payloads: prefer `Reload`, which refetches through your handlers.
+- `Authorize` runs when a channel is joined, and again every `ReauthorizeInterval` if set. Navigating away from the page (or logout, which redirects) closes the connection. To cut off a user immediately (ban, password change, logout on all devices), call `hub.Disconnect(match)`; events still queued for that client are not sent, the client reconnects and `Authorize` refuses it (if it looks access up, see §18.1). `match` runs while the hub is locked: keep it fast and don't call the hub from it. Avoid secrets in event payloads: prefer `Reload`, which refetches through your handlers.
 - Never trust the channel name for anything but routing: it comes from the client.
 - Defaults are fail-closed: `New` requires `Authorize`; invalid names are rejected; SSE and WebSocket refuse foreign `Origin`s; at most `MaxChannels` per connection and `MaxConnections` per instance; WebSockets must join a channel within `JoinTimeout`; client messages are capped (4 KB, 60 per 10 s, 10 refused subscribes); every write has a deadline; slow clients are dropped instead of buffering without limit.
+- **Anonymous connections count too.** A WebSocket takes a slot before it joins a channel, so visitors who never pass `Authorize` can fill `MaxConnections` and lock everyone out. Put the realtime routes behind your auth middleware so guests are refused before the upgrade, or set `ConnectionKey` with an IP fallback.
 - Denial-of-service checklist: set `ConnectionKey` (user ID) so one account cannot open thousands of streams; keep `Authorize` cheap (it runs per join); put a per-IP `limit_conn` in front for anonymous floods.
-- `security`-style regression tests live in `realtime/attack_test.go` (stalled readers, idle sockets, subscribe floods, connection caps, cross-origin SSE, revoked access).
+- `security`-style regression tests live in `realtime/attack_test.go` (stalled readers, idle sockets, subscribe floods, connection caps, cross-origin SSE, revoked access) and `realtime/review_test.go` (panicking `Authorize`, recycled contexts, payload snapshots, foreign pages).
 
 ### 18.12 Tests
 
@@ -1415,6 +1468,9 @@ go test -race ./realtime/...
 # load benchmark (server and client pinned to separate cores):
 go build -o /tmp/rtsrv ./_bench/realtime/server && go build -o /tmp/rtload ./_bench/realtime/load
 python3 _bench/realtime/run.py /tmp/rtsrv /tmp/rtload 200 500 2000
+# chat benchmark (Linux):
+go build -o /tmp/chatsrv ./_bench/chat/server && go build -o /tmp/chatload ./_bench/chat/load
+python3 _bench/chat/run.py '[["/tmp/chatsrv","sse",50,20,200,10],["/tmp/chatsrv","ws",50,20,200,10]]'
 
 # Browser end-to-end with the example app (Playwright):
 cd example && npm run build && go build -o app .
@@ -1653,6 +1709,184 @@ Don't write `err.Error()` to the response body; it may contain internal details.
 
 Either use `<svelte:head><title>…</title></svelte:head>` in components (updates on client navigation), or `ViewData(c, "title", …)` (first load only). Using both is fine.
 
+### 20.11 Realtime chat
+
+One room per page. Three rules make it reliable: **save, then publish**; **deduplicate by id**; **reload the messages on every (re)connect**. `currentUser` is your own session lookup, as in §20.1.
+
+```go
+// Message is the DTO sent both as a prop and over realtime.
+type Message struct {
+	ID        int64     `json:"id"`
+	From      string    `json:"from"`
+	Text      string    `json:"text"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type ChatStore interface {
+	IsMember(roomID, userID int64) bool
+	Latest(roomID int64, limit int) ([]Message, error) // oldest first
+	Save(roomID, userID int64, text string) (Message, error)
+}
+
+type chat struct {
+	store ChatStore
+	hub   *realtime.Hub
+}
+
+func roomChannel(id int64) string { return "room." + strconv.FormatInt(id, 10) }
+
+func newChatHub(store ChatStore) *realtime.Hub {
+	return realtime.New(realtime.Config{
+		Authorize: func(r *http.Request, channel string) bool {
+			c, ok := realtime.GinContext(r)
+			if !ok {
+				return false
+			}
+			user, ok := currentUser(c)
+			if !ok {
+				return false
+			}
+			id, found := strings.CutPrefix(channel, "room.")
+			roomID, err := strconv.ParseInt(id, 10, 64)
+			return found && err == nil && store.IsMember(roomID, user.ID) // asks the database every time
+		},
+		ReauthorizeInterval: time.Minute, // removed members lose the stream within a minute
+		ConnectionKey: func(r *http.Request) string {
+			c, ok := realtime.GinContext(r)
+			if !ok {
+				return r.RemoteAddr
+			}
+			if user, ok := currentUser(c); ok {
+				return "user:" + strconv.FormatInt(user.ID, 10)
+			}
+			return "ip:" + c.ClientIP()
+		},
+	})
+}
+
+func (h *chat) room(c *gin.Context) (int64, bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	user, ok := currentUser(c)
+	if err != nil || !ok || !h.store.IsMember(id, user.ID) {
+		c.AbortWithStatus(http.StatusNotFound)
+		return 0, false
+	}
+	return id, true
+}
+
+// GET /rooms/:id
+func (h *chat) show(c *gin.Context) {
+	id, ok := h.room(c)
+	if !ok {
+		return
+	}
+	ginertia.Render(c, "Chat/Room", gin.H{
+		"roomId":   id,
+		"messages": func() (any, error) { return h.store.Latest(id, 50) },
+	})
+}
+
+type messageInput struct {
+	Text string `json:"text" form:"text" binding:"required,max=2000"`
+}
+
+// POST /rooms/:id/messages
+func (h *chat) send(c *gin.Context) {
+	id, ok := h.room(c)
+	if !ok {
+		return
+	}
+	var in messageInput
+	if err := c.ShouldBind(&in); err != nil {
+		ginertia.WithErrors(c, ginertia.ValidationErrors(err, &in))
+		ginertia.Back(c)
+		return
+	}
+	user, _ := currentUser(c)
+	msg, err := h.store.Save(id, user.ID, in.Text) // 1. save
+	if err != nil {
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
+	}
+	_ = h.hub.Publish(roomChannel(id), "message", msg) // 2. then publish
+	ginertia.Back(c)
+}
+```
+
+```go
+// after ginertia.CSRF(...), inertia.Middleware() and your session middleware
+hub := newChatHub(store)
+defer hub.Close()
+h := &chat{store: store, hub: hub}
+
+app := r.Group("/", requireAuth) // guests never reach the realtime routes
+app.GET("/realtime/sse", hub.SSE())
+app.GET("/realtime/ws", hub.WebSocket())
+app.GET("/rooms/:id", h.show)
+app.POST("/rooms/:id/messages", h.send)
+```
+
+```svelte
+<!-- Pages/Chat/Room.svelte -->
+<script>
+  import { router, useForm } from '@inertiajs/svelte'
+  import { connectRealtime } from '../../lib/ginertia-realtime.js'
+
+  let { roomId, messages, errors } = $props()
+
+  let live = $state([]) // received over the stream
+  // Union of both sources by id: a message can arrive through either or both.
+  const all = $derived(
+    [...new Map([...messages, ...live].map((m) => [m.id, m])).values()].sort((a, b) => a.id - b.id),
+  )
+
+  // $derived keeps the effect from re-running on every reload: props are
+  // replaced each time, but this only changes when its value does.
+  const channel = $derived(`room.${roomId}`)
+
+  $effect(() => {
+    const name = channel
+    live = []
+    const rt = connectRealtime({
+      channels: [name],
+      transport: 'sse',
+      // Every (re)connect: fetch what was sent while no stream was open,
+      // including between the page render and the first connect.
+      onStatus: (s) => s === 'open' && router.reload({ only: ['messages'] }),
+    })
+    rt.on('message', (ev) => live.push(ev.data))
+    return () => rt.close()
+  })
+
+  const form = useForm({ text: '' })
+  function send(e) {
+    e.preventDefault()
+    form.post(`/rooms/${roomId}/messages`, {
+      only: ['messages', 'errors'],
+      preserveScroll: true,
+      onSuccess: () => form.reset(),
+    })
+  }
+</script>
+
+<ul>
+  {#each all as m (m.id)}
+    <li><b>{m.from}</b> {m.text}</li>
+  {/each}
+</ul>
+<form onsubmit={send}>
+  <input bind:value={form.text} maxlength="2000" autocomplete="off" />
+  <button disabled={form.processing}>Send</button>
+  {#if errors?.text}<p>{errors.text}</p>{/if}
+</form>
+```
+
+- **WebSocket instead of SSE:** set `transport: 'websocket'` and ``url: `/realtime/ws?channel=${name}` ``. With the channel in the URL the server joins it before the connection opens, so the reload in `onStatus` can't run ahead of the subscription.
+- **Many rooms on one page** (sidebar with unread counts): use one WebSocket connection with `rt.join(...)` / `rt.leave(...)` and check `ev.channel` in the listener. Raise `MaxChannels` (default 32) if needed.
+- **Longer absences:** the reload returns the latest 50 messages. If more can be missed, load older ones by id (§20.3) or accept `?after=<last id>`.
+- **Removing a member:** update the database, then `hub.Disconnect(match)` to cut the stream at once.
+- **Limits:** cap the message length (as above) and rate-limit the POST route; every message is multiplied by the size of the room.
+
 ---
 
 ## 21. Testing your handlers
@@ -1776,6 +2010,10 @@ Your responsibility:
 | SSE events arrive in bursts or late | a proxy or compression middleware buffers the stream: `proxy_buffering off` in nginx, no gzip on the SSE route (§18.9) |
 | WebSocket handshake gets 403 behind a proxy | the proxy rewrites `Host`, so the browser's `Origin` no longer matches: keep `Host`, or set `realtime.Config.OriginPatterns` |
 | Realtime events never reach other users with several instances | no `Broker` configured: each instance only knows its own connections (§18.7) |
+| The stream reopens and the page reloads in a loop | the `$effect` / `useEffect` that calls `connectRealtime` reads a prop directly: go through `$derived` or a primitive id (§18.3) |
+| Messages missing after a reconnect | the hub stores nothing: save before publishing and reload the prop when the status becomes `open` (§20.11) |
+| Every subscribe is refused with `forbidden` | `Authorize` returned false or panicked: set `Config.OnError` to see panics; check that session middleware runs before the realtime routes |
+| Logged-in users get 503 on realtime routes | `MaxConnections` is used up, often by anonymous sockets: set `ConnectionKey` and put the routes behind auth (§18.11) |
 | `router.reload` from realtime appends duplicates to a list | the prop is a `ginertia.Merge` prop: pass `reloadOptions: { reset: ['thatProp'] }` to `connectRealtime` |
 | Every navigation does a full reload | version mismatch: different builds across instances, or a changing `VersionFunc` |
 | Flash/errors lost after redirect | `Secret` differs across instances or is unset with multiple instances; data > 4 KB; or the redirect target loaded later than `CookieFlashStore.MaxAge` (server clocks out of sync?) |
@@ -1893,7 +2131,7 @@ type Event struct{ Channel, Name string; Data any; Reload []string }   // JSON: 
 type Subscription struct{ … }  // Join(ch) error, Leave(ch), Channels(), Reauthorize() []string, Events() <-chan Event, Done() <-chan struct{}, Err(), Request(), Close()
 type Broker interface{ Publish(ctx, []byte) error; Subscribe(ctx, func([]byte)) error }
 type Stats struct{ Connections int; Channels map[string]int }
-func GinContext(r *http.Request) (*gin.Context, bool)
+func GinContext(r *http.Request) (*gin.Context, bool)   // a copy: read only
 func ValidChannel(name string) bool
 const ReloadEvent = "reload"
 var ErrForbidden, ErrInvalidChannel, ErrTooManyChannels, ErrClosed, ErrServerFull, ErrTooManyConnections, ErrRevoked error
@@ -1917,7 +2155,7 @@ Use this list when adding ginertia to an existing Gin app (or when an AI agent s
 - [ ] Add `json` + `form` tags to input structs so error keys match client form keys.
 - [ ] Map DB models to DTOs before passing them as props.
 - [ ] Logout: `ClearHistory(c)` + client `router.flushAll()` on `clearHistory`.
-- [ ] Optional realtime: `realtime.New` with an `Authorize` that checks the session, mount `hub.SSE()` / `hub.WebSocket()` after auth middleware, call `hub.Reload(...)` after writes, `connectRealtime(...)` in pages with cleanup on unmount, a `Broker` when running several instances.
+- [ ] Optional realtime: `realtime.New` with an `Authorize` that looks access up, a `ConnectionKey` and `OnError`; mount `hub.SSE()` / `hub.WebSocket()` behind auth middleware; save, then `hub.Reload(...)` / `hub.Publish(...)`; `connectRealtime(...)` in pages with cleanup on unmount, a `Broker` when running several instances.
 - [ ] Production: build assets before `go build`, embed `all:public`, shared secret, HTTPS, same build on every instance.
 - [ ] Production: `Vite{DisableDev: true}`, `Secure: true` on `CSRFConfig` + `CookieFlashStore` behind a TLS proxy, body size limit before `CSRF`.
 - [ ] Redirects to user-supplied URLs go through `IsLocalURL`.
