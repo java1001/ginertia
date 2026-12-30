@@ -1,0 +1,741 @@
+diff --git b/_bench/chat/load/main.go b/_bench/chat/load/main.go
+new file mode 100644
+index 0000000..aa31b11
+--- /dev/null
++++ b/_bench/chat/load/main.go
+@@ -0,0 +1,181 @@
++// Chat load: -rooms rooms with -size members each; -rate messages/s in total, each sent by a member with POST.
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"flag"
++	"fmt"
++	"io"
++	"net/http"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/coder/websocket"
++)
++
++var (
++	connected, received, failed, dropped, sent, sendErr atomic.Int64
++	stopping                                            atomic.Bool
++	mu                                                  sync.Mutex
++	lats, acks                                          []int64
++)
++
++var tkey = []byte(`"t":`)
++
++func record(b []byte, buf *[]int64) {
++	i := bytes.Index(b, tkey)
++	if i < 0 {
++		return
++	}
++	b = b[i+4:]
++	var n int64
++	for _, c := range b {
++		if c < '0' || c > '9' {
++			break
++		}
++		n = n*10 + int64(c-'0')
++	}
++	received.Add(1)
++	*buf = append(*buf, time.Now().UnixNano()-n)
++}
++
++func main() {
++	mode := flag.String("mode", "sse", "")
++	rooms := flag.Int("rooms", 50, "")
++	size := flag.Int("size", 20, "")
++	rate := flag.Int("rate", 200, "")
++	secs := flag.Int("secs", 10, "")
++	base := flag.String("url", "http://127.0.0.1:9200", "")
++	flag.Parse()
++	n := *rooms * *size
++	ctx, cancel := context.WithCancel(context.Background())
++	cl := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256, DisableCompression: true}}
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			var buf []int64
++			q := "?channel=room." + strconv.Itoa(i%*rooms)
++			h := http.Header{"X-User": {"u" + strconv.Itoa(i)}}
++			if *mode == "sse" {
++				req, _ := http.NewRequestWithContext(ctx, "GET", *base+"/sse"+q, nil)
++				req.Header = h
++				res, err := cl.Do(req)
++				if err != nil || res.StatusCode != 200 {
++					failed.Add(1)
++					return
++				}
++				defer res.Body.Close()
++				connected.Add(1)
++				br := bufio.NewReaderSize(res.Body, 4096)
++				for {
++					line, err := br.ReadSlice('\n')
++					if err != nil {
++						break
++					}
++					if len(line) > 6 && line[0] == 'd' {
++						record(line, &buf)
++					}
++				}
++			} else {
++				c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(*base, "http")+"/ws"+q, &websocket.DialOptions{HTTPHeader: h})
++				if err != nil {
++					failed.Add(1)
++					return
++				}
++				defer c.CloseNow()
++				connected.Add(1)
++				for {
++					_, b, err := c.Read(ctx)
++					if err != nil {
++						break
++					}
++					record(b, &buf)
++				}
++			}
++			if !stopping.Load() {
++				dropped.Add(1)
++			}
++			mu.Lock()
++			lats = append(lats, buf...)
++			mu.Unlock()
++		}(i)
++		if i%50 == 49 {
++			time.Sleep(10 * time.Millisecond)
++		}
++	}
++	for connected.Load()+failed.Load() < int64(n) {
++		time.Sleep(20 * time.Millisecond)
++	}
++	fmt.Println("READY")
++	time.Sleep(5 * time.Second)
++	var ru0, ru1 syscall.Rusage
++	syscall.Getrusage(0, &ru0)
++	text := strings.Repeat("x", 100)
++	total := *rate * *secs
++	start := time.Now()
++	var sw sync.WaitGroup
++	for i := 0; i < total; i++ {
++		at := start.Add(time.Duration(float64(i) / float64(*rate) * 1e9))
++		if d := time.Until(at); d > 0 {
++			time.Sleep(d)
++		}
++		sw.Add(1)
++		go func(i int) {
++			defer sw.Done()
++			t0 := time.Now()
++			body := fmt.Sprintf(`{"text":"%s","t":%d}`, text, t0.UnixNano())
++			req, _ := http.NewRequest("POST", *base+"/rooms/"+strconv.Itoa(i%*rooms)+"/messages", strings.NewReader(body))
++			req.Header.Set("X-User", "u"+strconv.Itoa(i%n))
++			req.Header.Set("Content-Type", "application/json")
++			res, err := cl.Do(req)
++			if err != nil {
++				sendErr.Add(1)
++				return
++			}
++			io.Copy(io.Discard, res.Body)
++			res.Body.Close()
++			if res.StatusCode != 204 {
++				sendErr.Add(1)
++				return
++			}
++			sent.Add(1)
++			d := int64(time.Since(t0))
++			mu.Lock()
++			acks = append(acks, d)
++			mu.Unlock()
++		}(i)
++	}
++	sw.Wait()
++	elapsed := time.Since(start).Seconds()
++	syscall.Getrusage(0, &ru1)
++	fmt.Println("SENT")
++	time.Sleep(1500 * time.Millisecond)
++	stopping.Store(true)
++	cancel()
++	wg.Wait()
++	p := func(v []int64, q float64) float64 {
++		if len(v) == 0 {
++			return -1
++		}
++		return float64(v[int(float64(len(v)-1)*q)]) / 1e6
++	}
++	sort.Slice(lats, func(a, b int) bool { return lats[a] < lats[b] })
++	sort.Slice(acks, func(a, b int) bool { return acks[a] < acks[b] })
++	cpu := func(r syscall.Rusage) float64 {
++		return float64(r.Utime.Sec+r.Stime.Sec) + float64(r.Utime.Usec+r.Stime.Usec)/1e6
++	}
++	out, _ := json.Marshal(map[string]any{"sent": sent.Load(), "send_err": sendErr.Load(), "expected": sent.Load() * int64(*size), "received": received.Load(),
++		"conn_failed": failed.Load(), "dropped": dropped.Load(), "p50": p(lats, .5), "p95": p(lats, .95), "p99": p(lats, .99), "max": p(lats, 1), "ack_p50": p(acks, .5), "ack_p99": p(acks, .99),
++		"client_cpu_pct": (cpu(ru1) - cpu(ru0)) / elapsed * 100, "elapsed": elapsed})
++	fmt.Println(string(out))
++}
+diff --git b/_bench/chat/run.py b/_bench/chat/run.py
+new file mode 100644
+index 0000000..f565df9
+--- /dev/null
++++ b/_bench/chat/run.py
+@@ -0,0 +1,25 @@
++# Chat benchmark (Linux, 2+ cores): messages are sent with POST and received over SSE or
++# WebSocket; server on CPU0, load client on CPU1. Scenario: [server, mode, rooms, size, msgs/s, secs]
++#   go build -o /tmp/chatsrv ./_bench/chat/server && go build -o /tmp/chatload ./_bench/chat/load
++#   python3 _bench/chat/run.py '[["/tmp/chatsrv","sse",50,20,200,10],["/tmp/chatsrv","ws",50,20,200,10]]'
++import json,subprocess,sys,time,urllib.request
++B="http://127.0.0.1:9200"
++def st(gc=0): return json.load(urllib.request.urlopen(f"{B}/stats?gc={gc}"))
++def run(srvbin,mode,rooms,size,rate,secs=10):
++    srv=subprocess.Popen(["taskset","-c","0",srvbin],stderr=subprocess.DEVNULL,env={"GOMAXPROCS":"1"})
++    try:
++        for _ in range(100):
++            try: base=st(1); break
++            except OSError: time.sleep(.05)
++        cli=subprocess.Popen(["taskset","-c","1","/tmp/chatload","-mode",mode,"-rooms",str(rooms),"-size",str(size),"-rate",str(rate),"-secs",str(secs)],stdout=subprocess.PIPE,text=True)
++        assert cli.stdout.readline().strip()=="READY"
++        time.sleep(1); idle=st(1); time.sleep(3.5); c0=st()["cpu"]; t0=time.time()
++        assert cli.stdout.readline().strip()=="SENT"
++        s=st(); cpu=(s["cpu"]-c0)/(time.time()-t0)*100
++        o=json.loads(cli.stdout.readline()); cli.wait()
++        n=rooms*size
++        o.update(mode=mode,rooms=rooms,size=size,users=n,rate=rate,cpu=round(cpu,1),kb_conn=round((idle["rss_mb"]-base["rss_mb"])*1024/n,1),rss_load=round(s["rss_mb"],1),bin=srvbin)
++        return {k:(round(v,2) if isinstance(v,float) else v) for k,v in o.items()}
++    finally: srv.terminate(); srv.wait()
++if __name__=="__main__":
++    for a in json.loads(sys.argv[1]): print(json.dumps(run(*a)),flush=True)
+diff --git b/_bench/chat/server/main.go b/_bench/chat/server/main.go
+new file mode 100644
+index 0000000..1c3194c
+--- /dev/null
++++ b/_bench/chat/server/main.go
+@@ -0,0 +1,61 @@
++// Chat benchmark server: POST /rooms/:id/messages -> hub.Publish; receive over SSE or WebSocket.
++package main
++
++import (
++	"flag"
++	"log"
++	"net/http"
++	"os"
++	"runtime"
++	"strconv"
++	"strings"
++
++	"github.com/gin-gonic/gin"
++	"github.com/java1001/ginertia/realtime"
++)
++
++type msgIn struct {
++	Text string `json:"text" binding:"required,max=2000"`
++	T    int64  `json:"t"`
++}
++
++func main() {
++	addr := flag.String("addr", "127.0.0.1:9200", "")
++	flag.Parse()
++	gin.SetMode(gin.ReleaseMode)
++	hub := realtime.New(realtime.Config{
++		MaxConnections: -1,
++		Authorize: func(r *http.Request, ch string) bool {
++			c, ok := realtime.GinContext(r)
++			return ok && c.GetString("user") != "" && strings.HasPrefix(ch, "room.")
++		},
++	})
++	r := gin.New()
++	r.Use(gin.Recovery(), func(c *gin.Context) { c.Set("user", c.GetHeader("X-User")) })
++	r.GET("/sse", hub.SSE())
++	r.GET("/ws", hub.WebSocket())
++	r.POST("/rooms/:id/messages", func(c *gin.Context) {
++		var in msgIn
++		if err := c.ShouldBindJSON(&in); err != nil {
++			c.AbortWithStatus(422)
++			return
++		}
++		if err := hub.Publish("room."+c.Param("id"), "message", gin.H{"from": c.GetString("user"), "text": in.Text, "t": in.T}); err != nil {
++			c.AbortWithStatus(500)
++			return
++		}
++		c.Status(204)
++	})
++	r.GET("/stats", func(c *gin.Context) {
++		if c.Query("gc") == "1" {
++			runtime.GC()
++		}
++		b, _ := os.ReadFile("/proc/self/stat")
++		f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+2:]))
++		ut, _ := strconv.ParseFloat(f[11], 64)
++		st, _ := strconv.ParseFloat(f[12], 64)
++		rss, _ := strconv.ParseFloat(f[21], 64)
++		c.JSON(200, gin.H{"conns": hub.Stats().Connections, "cpu": (ut + st) / 100, "rss_mb": rss * 4096 / 1048576})
++	})
++	log.Fatal(http.ListenAndServe(*addr, r))
++}
+diff --git a/realtime/attack_test.go b/realtime/attack_test.go
+index e13c073..504890b 100644
+--- a/realtime/attack_test.go
++++ b/realtime/attack_test.go
+@@ -279,7 +279,7 @@ func TestEventEncodedOnce(t *testing.T) {
+ 			t.Fatal(err)
+ 		}
+ 	}
+-	if n := marshals.Load(); n != 2 { // one SSE frame + one WS frame, shared
++	if n := marshals.Load(); n != 1 { // when published; the SSE and WS frames reuse it
+ 		t.Fatalf("payload encoded %d times for 50 subscribers", n)
+ 	}
+ }
+diff --git a/realtime/client/ginertia-realtime.js b/realtime/client/ginertia-realtime.js
+index 66858b3..220cf29 100644
+--- a/realtime/client/ginertia-realtime.js
++++ b/realtime/client/ginertia-realtime.js
+@@ -117,8 +117,15 @@ export function connectRealtime(opts = {}) {
+     let es = null
+     let refused = 0
+     let retry = null
++    let reopened = false
+     function open(fresh) {
+-      if (fresh) { everOpened = false; refused = 0 } // manual reopen (join/leave), not a reconnect
++      if (fresh) { // manual reopen (join/leave), not a reconnect
++        // Events published while the old stream is closed and the new one is
++        // connecting are not delivered: reload once it is open.
++        reopened = everOpened
++        everOpened = false
++        refused = 0
++      }
+       clearTimeout(retry)
+       es?.close()
+       es = null
+@@ -126,7 +133,12 @@ export function connectRealtime(opts = {}) {
+       const qs = [...channels].map((c) => 'channel=' + encodeURIComponent(c)).join('&')
+       onStatus('connecting')
+       es = new EventSource(url + (url.includes('?') ? '&' : '?') + qs)
+-      es.onopen = () => { refused = 0; opened() }
++      es.onopen = () => {
++        refused = 0
++        if (reopened && reloadOnReconnect) queueReload(['*'])
++        reopened = false
++        opened()
++      }
+       es.onmessage = (m) => {
+         try { handle(JSON.parse(m.data)) } catch (e) { onError({ error: String(e) }) }
+       }
+diff --git a/realtime/hub.go b/realtime/hub.go
+index e29d385..1ba97a3 100644
+--- a/realtime/hub.go
++++ b/realtime/hub.go
+@@ -26,6 +26,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"runtime/debug"
+ 	"sync"
+ 	"time"
+ 
+@@ -47,6 +48,7 @@ type Event struct {
+ }
+ 
+ type encoded struct {
++	data            json.RawMessage // Data as it was when it was published
+ 	sseOnce, wsOnce sync.Once
+ 	sse, ws         []byte
+ 	sseErr, wsErr   error
+@@ -62,8 +64,16 @@ type wsMessage struct {
+ 	Error   string   `json:"error,omitempty"`
+ }
+ 
++// payload is Data for the wire: the snapshot taken by Send if there is one.
++func (ev Event) payload() any {
++	if ev.enc != nil && ev.enc.data != nil {
++		return ev.enc.data
++	}
++	return ev.Data
++}
++
+ func (ev Event) encodeSSE() ([]byte, error) {
+-	b, err := json.Marshal(Event{Channel: ev.Channel, Name: ev.Name, Data: ev.Data, Reload: ev.Reload})
++	b, err := json.Marshal(Event{Channel: ev.Channel, Name: ev.Name, Data: ev.payload(), Reload: ev.Reload})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -75,7 +85,7 @@ func (ev Event) encodeSSE() ([]byte, error) {
+ }
+ 
+ func (ev Event) encodeWS() ([]byte, error) {
+-	return json.Marshal(wsMessage{Type: "event", Channel: ev.Channel, Event: ev.Name, Data: ev.Data, Reload: ev.Reload})
++	return json.Marshal(wsMessage{Type: "event", Channel: ev.Channel, Event: ev.Name, Data: ev.payload(), Reload: ev.Reload})
+ }
+ 
+ // sseFrame returns the complete SSE message ("data: {...}\n\n").
+@@ -290,10 +300,23 @@ func (h *Hub) Send(ev Event) error {
+ 	if closed {
+ 		return ErrClosed
+ 	}
++	// Encode Data now, not later in the connection goroutines: the caller may
++	// keep changing the value after Publish returns, which would race with the
++	// encoder and could send fields that were added after publishing.
++	ev.enc = &encoded{}
++	if ev.Data != nil {
++		raw, err := json.Marshal(ev.Data)
++		if err != nil {
++			return fmt.Errorf("realtime: encode event data: %w", err)
++		}
++		ev.enc.data = raw
++	}
++	ev.Reload = append([]string(nil), ev.Reload...)
+ 	if h.cfg.Broker == nil {
+ 		h.deliver(ev)
+ 		return nil
+ 	}
++	ev.Data = ev.payload()
+ 	b, err := json.Marshal(ev)
+ 	if err != nil {
+ 		return fmt.Errorf("realtime: encode event: %w", err)
+@@ -306,7 +329,9 @@ func (h *Hub) Send(ev Event) error {
+ // deliver fans an event out to local subscribers without ever blocking the
+ // publisher: a subscriber whose buffer is full is closed instead.
+ func (h *Hub) deliver(ev Event) {
+-	ev.enc = &encoded{}
++	if ev.enc == nil { // from the broker
++		ev.enc = &encoded{}
++	}
+ 	var slow []*Subscription
+ 	h.mu.RLock()
+ 	for s := range h.subs[ev.Channel] {
+@@ -455,6 +480,20 @@ func (h *Hub) Subscribe(r *http.Request, channels ...string) (*Subscription, err
+ 	return s, nil
+ }
+ 
++// authorize runs Config.Authorize and treats a panic as "refused". WebSocket
++// joins run outside the HTTP handler goroutine, where gin.Recovery cannot
++// catch a panic: without this, one bad request would stop the whole process
++// (and in Subscribe it would leak the connection slot).
++func (h *Hub) authorize(r *http.Request, channel string) (ok bool) {
++	defer func() {
++		if p := recover(); p != nil {
++			ok = false
++			h.cfg.OnError(fmt.Errorf("realtime: Authorize panicked for channel %q: %v\n%s", channel, p, debug.Stack()))
++		}
++	}()
++	return h.cfg.Authorize(r, channel)
++}
++
+ // Join subscribes to one more channel after checking Config.Authorize.
+ func (s *Subscription) Join(channel string) error {
+ 	if !ValidChannel(channel) {
+@@ -475,7 +514,7 @@ func (s *Subscription) Join(channel string) error {
+ 	}
+ 	s.mu.Unlock()
+ 
+-	if !s.hub.cfg.Authorize(s.req, channel) {
++	if !s.hub.authorize(s.req, channel) {
+ 		return ErrForbidden
+ 	}
+ 
+@@ -529,6 +568,15 @@ func (s *Subscription) Events() <-chan Event { return s.ch }
+ // client fell too far behind).
+ func (s *Subscription) Done() <-chan struct{} { return s.done }
+ 
++func (s *Subscription) ended() bool {
++	select {
++	case <-s.done:
++		return true
++	default:
++		return false
++	}
++}
++
+ // Err reports why the subscription ended (nil while open or after Close).
+ func (s *Subscription) Err() error {
+ 	s.mu.Lock()
+@@ -544,7 +592,7 @@ func (s *Subscription) Err() error {
+ // Config.ReauthorizeInterval; custom transports can do the same.
+ func (s *Subscription) Reauthorize() (revoked []string) {
+ 	for _, ch := range s.Channels() {
+-		if !s.hub.cfg.Authorize(s.req, ch) {
++		if !s.hub.authorize(s.req, ch) {
+ 			s.Leave(ch)
+ 			revoked = append(revoked, ch)
+ 		}
+@@ -610,11 +658,15 @@ type ginCtxKey struct{}
+ // GinContext returns the *gin.Context of a request handled by Hub.SSE or
+ // Hub.WebSocket, so Authorize can read values set by earlier middleware
+ // (c.Get("user")). It returns false for requests from other transports.
++//
++// The context is a copy (gin.Context.Copy): Authorize can still be running
++// when the handler returns and Gin reuses the original for another request.
++// Read values from it; don't write a response.
+ func GinContext(r *http.Request) (*gin.Context, bool) {
+ 	c, ok := r.Context().Value(ginCtxKey{}).(*gin.Context)
+ 	return c, ok
+ }
+ 
+ func withGin(c *gin.Context) *http.Request {
+-	return c.Request.WithContext(context.WithValue(c.Request.Context(), ginCtxKey{}, c))
++	return c.Request.WithContext(context.WithValue(c.Request.Context(), ginCtxKey{}, c.Copy()))
+ }
+diff --git b/realtime/review_test.go b/realtime/review_test.go
+new file mode 100644
+index 0000000..e547c6e
+--- /dev/null
++++ b/realtime/review_test.go
+@@ -0,0 +1,190 @@
++package realtime
++
++// Regression tests for the December 2026 security review.
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/coder/websocket"
++	"github.com/gin-gonic/gin"
++)
++
++func reviewServer(t *testing.T, h *Hub, mw ...gin.HandlerFunc) *httptest.Server {
++	t.Helper()
++	r := gin.New()
++	r.Use(gin.RecoveryWithWriter(io.Discard))
++	r.GET("/public", func(c *gin.Context) { c.Set("user", "someone-else"); c.String(200, "ok") })
++	r.GET("/sse", append(mw, h.SSE())...)
++	r.GET("/ws", append(mw, h.WebSocket())...)
++	s := httptest.NewServer(r)
++	t.Cleanup(func() { h.Close(); s.CloseClientConnections(); s.Close() })
++	return s
++}
++
++func wsURL(s *httptest.Server) string { return "ws" + strings.TrimPrefix(s.URL, "http") + "/ws" }
++
++func getStatus(t *testing.T, url string, hdr map[string]string) int {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel) // keeps accepted streams open until the test ends
++	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
++	for k, v := range hdr {
++		req.Header.Set(k, v)
++	}
++	res, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return res.StatusCode
++}
++
++// A panic in Authorize runs in the WebSocket reader goroutine, outside
++// gin.Recovery. It must refuse the channel, not stop the process.
++func TestReviewAuthorizePanicOnSubscribe(t *testing.T) {
++	var reported atomic.Int64
++	h := New(Config{
++		Authorize: func(*http.Request, string) bool { panic("nil user") },
++		OnError:   func(error) { reported.Add(1) },
++	})
++	s := reviewServer(t, h)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	c, _, err := websocket.Dial(ctx, wsURL(s), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.CloseNow()
++	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","channel":"a"}`)); err != nil {
++		t.Fatal(err)
++	}
++	_, b, err := c.Read(ctx)
++	if err != nil || !strings.Contains(string(b), "forbidden") {
++		t.Fatalf("got %s, %v; want a forbidden error", b, err)
++	}
++	if reported.Load() == 0 {
++		t.Error("panic was not reported to OnError")
++	}
++}
++
++// The same panic while opening must not leak the connection slot.
++func TestReviewAuthorizePanicFreesSlot(t *testing.T) {
++	h := New(Config{MaxConnections: 5, Authorize: func(_ *http.Request, ch string) bool {
++		if ch == "boom" {
++			panic("x")
++		}
++		return true
++	}})
++	s := reviewServer(t, h)
++	for range 10 {
++		if got := getStatus(t, s.URL+"/sse?channel=boom", nil); got != 403 {
++			t.Fatalf("status = %d, want 403", got)
++		}
++	}
++	if got := getStatus(t, s.URL+"/sse?channel=ok", nil); got != 200 {
++		t.Fatalf("status = %d, want 200: slots leaked", got)
++	}
++}
++
++// Authorize may outlive the handler; it must never see another request's
++// gin.Context.
++func TestReviewAuthorizeKeepsItsOwnContext(t *testing.T) {
++	var calls, wrong atomic.Int64
++	h := New(Config{Authorize: func(r *http.Request, _ string) bool {
++		c, _ := GinContext(r)
++		time.Sleep(20 * time.Millisecond)
++		if c.GetString("user") != "me" {
++			wrong.Add(1)
++		}
++		calls.Add(1)
++		return true
++	}})
++	s := reviewServer(t, h, func(c *gin.Context) { c.Set("user", "me") })
++	stop := make(chan struct{})
++	var wg sync.WaitGroup
++	for range 4 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++				}
++				if res, err := http.Get(s.URL + "/public"); err == nil {
++					io.Copy(io.Discard, res.Body)
++					res.Body.Close()
++				}
++			}
++		}()
++	}
++	for range 100 {
++		c, _, err := websocket.Dial(context.Background(), wsURL(s), nil)
++		if err != nil {
++			continue
++		}
++		c.Write(context.Background(), websocket.MessageText, []byte(`{"type":"subscribe","channel":"a"}`))
++		time.Sleep(3 * time.Millisecond)
++		h.Disconnect(func(*http.Request) bool { return true })
++		c.CloseNow()
++	}
++	time.Sleep(50 * time.Millisecond)
++	close(stop)
++	wg.Wait()
++	if calls.Load() == 0 || wrong.Load() > 0 {
++		t.Fatalf("%d of %d Authorize calls saw another request", wrong.Load(), calls.Load())
++	}
++}
++
++// Changing the payload after Publish must not change (or race with) what
++// subscribers get, and encoding errors must be returned.
++func TestReviewPublishSnapshotsData(t *testing.T) {
++	h := newHub(t)
++	sub, err := h.Subscribe(req(), "a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	m := gin.H{"text": "hi"}
++	if err := h.Publish("a", "message", m); err != nil {
++		t.Fatal(err)
++	}
++	m["password_hash"] = "secret"
++	b, err := recv(t, sub).sseFrame()
++	if err != nil || strings.Contains(string(b), "secret") {
++		t.Fatalf("late change was sent: %s, %v", b, err)
++	}
++	if err := h.Publish("a", "message", make(chan int)); err == nil {
++		t.Error("Publish hid an encoding error")
++	}
++}
++
++// Foreign pages must not run Authorize or take connection slots.
++func TestReviewForeignPagesUseNothing(t *testing.T) {
++	var calls atomic.Int64
++	h := New(Config{Authorize: func(*http.Request, string) bool { calls.Add(1); return true }})
++	s := reviewServer(t, h)
++	_, res, err := websocket.Dial(context.Background(), wsURL(s)+"?channel=a",
++		&websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://evil.example"}}})
++	if err == nil || res.StatusCode != 403 {
++		t.Fatalf("cross-origin WebSocket accepted: %v", err)
++	}
++	for _, site := range []string{"cross-site", "same-site"} {
++		if got := getStatus(t, s.URL+"/sse?channel=a", map[string]string{"Sec-Fetch-Site": site}); got != 403 {
++			t.Errorf("Sec-Fetch-Site %s without Origin: status %d, want 403", site, got)
++		}
++	}
++	if calls.Load() != 0 {
++		t.Errorf("Authorize ran %d times for foreign pages", calls.Load())
++	}
++	if got := getStatus(t, s.URL+"/sse?channel=a", map[string]string{"Sec-Fetch-Site": "same-origin"}); got != 200 {
++		t.Errorf("same-origin status = %d, want 200", got)
++	}
++}
+diff --git a/realtime/transport.go b/realtime/transport.go
+index 954ddd2..06f7c80 100644
+--- a/realtime/transport.go
++++ b/realtime/transport.go
+@@ -45,11 +45,18 @@ func statusFor(err error) int {
+ 
+ // originAllowed applies the same rule as the WebSocket handshake: no Origin
+ // header (same-origin GET or a non-browser client), the request's own host,
+-// or a host matching Config.OriginPatterns.
++// or a host matching Config.OriginPatterns. A request without Origin that the
++// browser marks as coming from another site (<img src="/realtime/sse?...">)
++// is refused: it could not read the stream, but would use up the visitor's
++// connection quota. A real cross-origin EventSource always sends Origin.
+ func (h *Hub) originAllowed(r *http.Request) bool {
+ 	origin := r.Header.Get("Origin")
+ 	if origin == "" {
+-		return true
++		switch r.Header.Get("Sec-Fetch-Site") {
++		case "", "same-origin", "none":
++			return true
++		}
++		return false
+ 	}
+ 	u, err := url.Parse(origin)
+ 	if err != nil || u.Host == "" {
+@@ -157,6 +164,9 @@ func (h *Hub) SSE() gin.HandlerFunc {
+ 					return
+ 				}
+ 			case ev := <-sub.Events():
++				if sub.ended() {
++					return // e.g. Hub.Disconnect: don't send what is still queued
++				}
+ 				b, err := ev.sseFrame()
+ 				if err != nil {
+ 					h.cfg.OnError(err)
+@@ -206,6 +216,12 @@ const (
+ // CSRF and validation apply.
+ func (h *Hub) WebSocket() gin.HandlerFunc {
+ 	return func(c *gin.Context) {
++		// Before Subscribe, so a foreign page can't run Authorize with the
++		// visitor's cookies or take a connection slot.
++		if !h.originAllowed(c.Request) {
++			c.AbortWithStatus(http.StatusForbidden)
++			return
++		}
+ 		req := withGin(c)
+ 		initial := channelsFromQuery(c)
+ 		// Check caps and initial channels before upgrading so a rejected
+@@ -343,6 +359,9 @@ func (h *Hub) WebSocket() gin.HandlerFunc {
+ 					return
+ 				}
+ 			case ev := <-sub.Events():
++				if sub.ended() {
++					continue // the Done case closes the connection
++				}
+ 				b, err := ev.wsFrame()
+ 				if err != nil {
+ 					h.cfg.OnError(err)

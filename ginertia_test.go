@@ -494,6 +494,29 @@ func TestPrefetchKeepsFlash(t *testing.T) {
 	}
 }
 
+// An EventSource reconnect or a WebSocket upgrade landing between a redirect
+// and the next page load must not consume the flash meant for that page.
+func TestStreamsKeepFlash(t *testing.T) {
+	r := newRouter(newEngine(t))
+	r.POST("/save", func(c *gin.Context) { Flash(c, "success", "ok"); Redirect(c, "/") })
+	r.GET("/", func(c *gin.Context) { Render(c, "P", nil) })
+	r.GET("/events", func(c *gin.Context) { c.Status(200) })
+	cookie := do(r, "POST", "/save", inertia).Result().Cookies()[0]
+	withCookie := func(req *http.Request) { req.AddCookie(cookie) }
+
+	for name, opt := range map[string]reqOpt{
+		"sse":       hdr("Accept", "text/event-stream"),
+		"websocket": func(r *http.Request) { r.Header.Set("Connection", "Upgrade"); r.Header.Set("Upgrade", "websocket") },
+	} {
+		if w := do(r, "GET", "/events", withCookie, opt); len(w.Result().Cookies()) != 0 {
+			t.Fatalf("%s request touched the flash cookie", name)
+		}
+	}
+	if p := decodePage(t, do(r, "GET", "/", inertia, withCookie)); p.Flash["success"] != "ok" {
+		t.Fatal("flash lost")
+	}
+}
+
 func mapFS(view string) fstest.MapFS { return fstest.MapFS{"app.html": {Data: []byte(view)}} }
 
 func t0() *testing.T { return &testing.T{} }

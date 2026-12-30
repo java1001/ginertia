@@ -237,9 +237,10 @@ func (e *Engine) Middleware() gin.HandlerFunc {
 		c.Set(stateKey, st)
 		addVary(c.Writer.Header(), HeaderInertia)
 
-		// A prefetch (hover on <Link prefetch>) must not consume flash
-		// data meant for the page the user is actually on.
-		if c.GetHeader("Purpose") != "prefetch" {
+		// A prefetch (hover on <Link prefetch>) or a long-lived stream
+		// (SSE, WebSocket) must not consume flash data meant for the page
+		// the user is actually on.
+		if c.GetHeader("Purpose") != "prefetch" && !IsStream(c) {
 			if in, err := e.cfg.Flash.Read(c); err == nil && in != nil && !in.empty() {
 				st.incoming = in
 			}
@@ -277,6 +278,19 @@ func getState(c *gin.Context) *state {
 		panic("ginertia: Middleware() is not registered on this route")
 	}
 	return v.(*state)
+}
+
+// IsStream reports whether the request opens a long-lived stream: a
+// WebSocket upgrade or an EventSource (SSE) connection. The middleware never
+// consumes flash data on such requests, so an EventSource reconnecting
+// between a redirect and the next page load cannot swallow a toast or
+// validation errors.
+func IsStream(c *gin.Context) bool {
+	r := c.Request
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 }
 
 // IsInertia reports whether the request was made by the Inertia client.

@@ -136,3 +136,9 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1
 .post p { margin: 0; }
 .feed-status { text-align: center; padding: 16px; }
 .count { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+/* realtime indicator */
+.live { display: flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--muted, #888); margin: -.5rem 0 1rem; }
+.live .dot { width: .5rem; height: .5rem; border-radius: 50%; background: #c9a227; }
+.live[data-status="open"] .dot { background: #2fa36b; }
+.live[data-status="closed"] .dot { background: #e5484d; }

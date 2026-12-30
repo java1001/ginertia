@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/java1001/ginertia"
+	"github.com/java1001/ginertia/realtime"
 )
 
 type User struct {
@@ -33,6 +34,12 @@ type handlers struct {
 	store *store
 	posts []Post
 	sess  *session
+	hub   *realtime.Hub
+}
+
+// usersChanged tells every open Users page to reload its list and stats.
+func (h *handlers) usersChanged() {
+	h.hub.Reload("users", "users", "stats", "hasMore")
 }
 
 type Post struct {
@@ -116,6 +123,8 @@ func (h *handlers) usersStore(c *gin.Context) {
 		return
 	}
 	u := h.store.create(in)
+	h.usersChanged()
+	h.hub.Publish("users", "user.created", gin.H{"name": u.Name})
 	ginertia.Flash(c, "success", fmt.Sprintf("Created %s.", u.Name))
 	ginertia.Redirect(c, "/users")
 }
@@ -147,6 +156,7 @@ func (h *handlers) usersUpdate(c *gin.Context) {
 		return
 	}
 	h.store.update(u.ID, in)
+	h.usersChanged()
 	ginertia.Flash(c, "success", "Saved.")
 	// A plain c.Redirect(302) works too: the middleware turns it into 303.
 	c.Redirect(http.StatusFound, "/users")
@@ -155,6 +165,7 @@ func (h *handlers) usersUpdate(c *gin.Context) {
 func (h *handlers) usersDestroy(c *gin.Context) {
 	if u, ok := h.store.find(c.Param("id")); ok {
 		h.store.delete(u.ID)
+		h.usersChanged()
 		ginertia.Flash(c, "success", fmt.Sprintf("Deleted %s.", u.Name))
 	}
 	ginertia.Back(c, "/users")

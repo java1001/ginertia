@@ -33,9 +33,16 @@ r.GET("/users", func(c *gin.Context) {
 - Built-in CSRF middleware and HMAC-signed flash cookies.
 - Validation errors from `go-playground/validator` mapped to form field names.
 - Ships as a single binary: views and assets can be embedded with `embed.FS`.
+- Realtime push over SSE or WebSocket: `hub.Reload("users", "users", "stats")` and every open page reloads just those props.
 - Frontend-agnostic: works with `@inertiajs/svelte`, `@inertiajs/vue3` and `@inertiajs/react`.
 
 Tested with `@inertiajs/svelte` 3.8, Svelte 5, Vite 8, Gin 1.11 and Go 1.24.
+
+## Built with ginertia
+
+- [PythonPro](https://pythonpro.org/): an in-browser Python playground, developer tools, and a Python & AI job board.
+
+Using ginertia in production? Open a pull request to add your site.
 
 ---
 
@@ -247,6 +254,33 @@ type FlashStore interface {
     Write(c *gin.Context, d *ginertia.FlashData) error // nil clears it
 }
 ```
+
+## Realtime (SSE, WebSocket)
+
+```go
+import "github.com/java1001/ginertia/realtime"
+
+hub := realtime.New(realtime.Config{
+    Authorize: func(r *http.Request, channel string) bool { /* check the session */ },
+})
+r.GET("/realtime/sse", hub.SSE())
+r.GET("/realtime/ws", hub.WebSocket())
+
+// after a write:
+hub.Reload("users", "users", "stats")              // pages reload these props
+hub.Publish("chat.7", "message", msg)              // or push a payload
+```
+
+```js
+// copy realtime/client/ginertia-realtime.js into your frontend
+import { router } from '@inertiajs/svelte'
+import { connectRealtime } from './lib/ginertia-realtime.js'
+
+const rt = connectRealtime({ router, channels: ['users'], transport: 'sse' }) // or 'websocket'
+rt.on('message', (ev) => console.log(ev.data))
+```
+
+Multi-instance fan-out via a `Broker` (Redis example in the docs). Full guide: [DOCS.md §18](DOCS.md#18-realtime-sse-websocket).
 
 ## Example app (`example/`)
 

@@ -1,5 +1,6 @@
 <script>
-  import { Link, Deferred, router } from '@inertiajs/svelte'
+  import { Link, Deferred, router, page as inertia } from '@inertiajs/svelte'
+  import { connectRealtime } from '../../lib/ginertia-realtime.js'
 
   // users: ginertia.Merge(...)  → appended on "Load more"
   // stats: ginertia.Defer(...)  → arrives in a second request
@@ -23,6 +24,23 @@
   }
 
   const fmt = (iso) => new Date(iso).toLocaleDateString()
+
+  // Realtime: when anyone creates, edits or deletes a user, the Go handler
+  // calls hub.Reload("users", "users", "stats", "hasMore") and this page
+  // reloads just those props. "users" is a Merge prop, so reset it instead
+  // of appending.
+  let live = $state({ status: 'connecting', last: '' })
+  $effect(() => {
+    const rt = connectRealtime({
+      router,
+      transport: inertia.props.realtime.transport,
+      channels: ['users'],
+      reloadOptions: { reset: ['users'] },
+      onStatus: (s) => (live.status = s),
+    })
+    rt.on('user.created', (ev) => (live.last = `${ev.data.name} was just added`))
+    return () => rt.close()
+  })
 </script>
 
 <svelte:head><title>Users · Ginertia</title></svelte:head>
@@ -31,6 +49,11 @@
   <h1>Users</h1>
   <Link href="/users/create" class="btn">New user</Link>
 </div>
+
+<p class="live" data-status={live.status}>
+  <span class="dot"></span> Live ({inertia.props.realtime.transport}): {live.status}
+  {#if live.last}<b class="live-msg"> · {live.last}</b>{/if}
+</p>
 
 <div class="stats">
   <Deferred data="stats">

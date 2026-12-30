@@ -5,7 +5,7 @@
 
 - Module: `github.com/java1001/ginertia`
 - Source: https://github.com/java1001/ginertia
-- Package: `ginertia`
+- Packages: `ginertia` (core), `ginertia/realtime` (SSE + WebSocket push)
 - Requires: Go 1.24+, Gin 1.11+, `github.com/go-playground/validator/v10`
 - Client: `@inertiajs/svelte` 3.x (tested 3.8 with Svelte 5, Vite 8); `@inertiajs/vue3` / `@inertiajs/react` 3.x use the same server side
 - Docs site: https://ginertia.org
@@ -31,15 +31,16 @@
 15. [Server-side rendering (SSR)](#15-server-side-rendering-ssr)
 16. [CSRF protection](#16-csrf-protection)
 17. [Flash stores](#17-flash-stores)
-18. [Wire protocol reference](#18-wire-protocol-reference)
-19. [Recipes](#19-recipes)
-20. [Testing your handlers](#20-testing-your-handlers)
-21. [Production deployment](#21-production-deployment)
-22. [Security model](#22-security-model)
-23. [Limitations](#23-limitations)
-24. [Troubleshooting](#24-troubleshooting)
-25. [Complete exported API](#25-complete-exported-api)
-26. [Integration checklist](#26-integration-checklist)
+18. [Realtime (SSE, WebSocket)](#18-realtime-sse-websocket)
+19. [Wire protocol reference](#19-wire-protocol-reference)
+20. [Recipes](#20-recipes)
+21. [Testing your handlers](#21-testing-your-handlers)
+22. [Production deployment](#22-production-deployment)
+23. [Security model](#23-security-model)
+24. [Limitations](#24-limitations)
+25. [Troubleshooting](#25-troubleshooting)
+26. [Complete exported API](#26-complete-exported-api)
+27. [Integration checklist](#27-integration-checklist)
 
 ---
 
@@ -91,6 +92,7 @@ myapp/
 │   ├── app.js                   # client entry (Vite input)
 │   ├── ssr.js                   # optional SSR entry
 │   ├── Layout.svelte
+│   ├── lib/ginertia-realtime.js # optional: realtime client (§18), copied from realtime/client/
 │   └── Pages/
 │       ├── Home.svelte          # Render(c, "Home", ...)
 │       └── Users/
@@ -390,7 +392,7 @@ Before the handler:
 
 1. Creates per-request state and stores it in the Gin context (key `"ginertia.state"`).
 2. Appends `X-Inertia` to the `Vary` response header (never overwrites existing values).
-3. Reads (and consumes) flash data from the `FlashStore`, **unless** the request has `Purpose: prefetch`.
+3. Reads (and consumes) flash data from the `FlashStore`, **unless** the request has `Purpose: prefetch` or is a stream (`IsStream`: `Upgrade: websocket` or `Accept: text/event-stream`), so a prefetch or an EventSource reconnect can never swallow a toast or validation errors.
 4. If the request is an Inertia `GET` (`X-Inertia: true`) and `X-Inertia-Version` ≠ `Engine.Version()`:
    - re-writes any consumed flash data so it survives the reload,
    - responds `409 Conflict` with `X-Inertia-Location: <request URI>` (relative URL; leading slashes collapsed so `//evil.example` becomes `/evil.example`),
@@ -400,10 +402,11 @@ After the handler:
 
 5. If the request is an Inertia request, the response status is `302`, nothing has been written yet, and the method is `PUT`, `PATCH` or `DELETE`, the status is rewritten to `303 See Other`. This makes a plain `c.Redirect(http.StatusFound, …)` safe.
 
-### `IsInertia`
+### `IsInertia` / `IsStream`
 
 ```go
 func IsInertia(c *gin.Context) bool // X-Inertia header == "true"
+func IsStream(c *gin.Context) bool  // WebSocket upgrade or EventSource (Accept: text/event-stream)
 ```
 
 ---
@@ -676,7 +679,7 @@ var DefaultMessage MessageFunc
 
 If you call `WithErrors`/`Flash` and then `Render` **in the same request** (no redirect), the data is included in that response and the store entry is cleared.
 
-Flash data also survives: a 409 version-mismatch reload, and prefetch requests (`Purpose: prefetch` does not consume it).
+Flash data also survives: a 409 version-mismatch reload, prefetch requests (`Purpose: prefetch` does not consume it), and stream requests (SSE / WebSocket, see `IsStream`).
 
 ### `WithErrors`
 
@@ -1105,7 +1108,323 @@ func (SessionFlash) Write(c *gin.Context, d *ginertia.FlashData) error {
 
 ---
 
-## 18. Wire protocol reference
+## 18. Realtime (SSE, WebSocket)
+
+Push changes to open pages without polling. The model is Laravel Broadcasting + Echo: a handler changes data and tells a **hub** which Inertia props are stale; every browser subscribed to that **channel** reloads just those props with a normal Inertia partial reload. Authorization, DTOs and validation stay in your Gin handlers: realtime only carries the signal (or a small payload when you need one).
+
+| Piece | Import / file | Notes |
+|---|---|---|
+| Hub, SSE, WebSocket | `github.com/java1001/ginertia/realtime` | Same module as ginertia. Only dependency: `github.com/coder/websocket` (no transitive deps) |
+| Browser client | `realtime/client/ginertia-realtime.js` | Copy into your frontend (like the Vite plugin). No dependencies; works with Svelte, Vue and React |
+
+```
+handler ──hub.Reload("users", "users", "stats")──▶ Hub ──(Broker: Redis/NATS, optional)──▶ every instance
+                                                     │
+                         SSE / WebSocket ◀───────┘  {"channel":"users","event":"reload","reload":["users","stats"]}
+                                                     │
+browser: ginertia-realtime.js ──router.reload({ only: ["users","stats"] })──▶ GET /users (partial) ──▶ your handler
+```
+
+### 18.1 Server setup
+
+```go
+import "github.com/java1001/ginertia/realtime"
+
+hub := realtime.New(realtime.Config{
+	// Required. Called once per channel when a client subscribes.
+	Authorize: func(r *http.Request, channel string) bool {
+		c, ok := realtime.GinContext(r) // the request's *gin.Context (SSE / WebSocket)
+		if !ok {
+			return false
+		}
+		user, ok := currentUser(c)
+		switch {
+		case channel == "users":
+			return ok
+		case strings.HasPrefix(channel, "user."):
+			return ok && channel == "user."+strconv.Itoa(user.ID)
+		}
+		return false
+	},
+})
+defer hub.Close()
+
+r.GET("/realtime/sse", hub.SSE())       // Server-Sent Events
+r.GET("/realtime/ws", hub.WebSocket())  // WebSocket
+```
+
+Register these routes after your session/auth middleware so `Authorize` can see the user. They may sit behind `inertia.Middleware()` and `ginertia.CSRF(...)`: both are GET requests, and the middleware never consumes flash data on stream requests (`ginertia.IsStream`).
+
+`Config`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `Authorize func(r *http.Request, channel string) bool` | — (required, `New` panics without it) | May this client receive events on `channel`? |
+| `Broker Broker` | nil | Fan-out between instances (§18.7) |
+| `BufferSize int` | 64 | Events queued per connection. A connection that falls further behind is closed; the client reconnects and reloads, so nothing is silently lost |
+| `MaxChannels int` | 32 | Channels per connection |
+| `Heartbeat time.Duration` | 25s | SSE comment / WebSocket ping interval (keeps proxies from closing idle streams) |
+| `WriteTimeout time.Duration` | 10s | Per WebSocket write/ping, and per broker publish |
+| `OriginPatterns []string` | none | Extra origins (host patterns, `*.example.com`) allowed to open WebSockets. Same-origin only by default |
+| `OnError func(error)` | ignore | Broker and encoding errors |
+| `MaxConnections int` | 10000 | Open connections on this instance; beyond it new clients get 503. Negative = unlimited |
+| `ConnectionKey func(r) string` | nil | Identifies a client for the per-client cap: the user ID from the session (best) or the IP |
+| `MaxConnectionsPerKey int` | 10 (when `ConnectionKey` is set) | Connections per client; beyond it 429. Stops one account or IP from exhausting the server |
+| `JoinTimeout time.Duration` | 10s | A WebSocket that joins no channel within this time is closed (1008). Without it, connections that never pass `Authorize` could pile up |
+| `ReauthorizeInterval time.Duration` | 0 (off) | Re-run `Authorize` for every joined channel this often; channels no longer allowed are dropped (SSE closes, WebSocket gets `{"type":"error","error":"forbidden"}`) |
+
+Channel names: 1–200 bytes of letters, digits and `. _ - : @ /` (`ValidChannel`). Convention: `users`, `user.42`, `team.7.chat`.
+
+### 18.2 Publishing
+
+```go
+hub.Reload("users", "users", "stats")      // reload these props on every subscribed page
+hub.Reload("users")                         // no props: reload the whole page
+hub.Publish("team.7.chat", "message", msg)  // named event with a JSON payload
+hub.Send(realtime.Event{Channel: "users", Name: "user.created", Data: dto, Reload: []string{"users"}})
+```
+
+- Publishing never blocks on slow clients and is safe from any goroutine.
+- Payloads reach the browser as JSON, like props: never put secrets in them, and prefer `Reload` (the client then fetches through your handler, which applies authorization and DTO mapping).
+- Errors: `ErrInvalidChannel`, `ErrClosed`, or the broker's error.
+
+Typical handler:
+
+```go
+func (h *handlers) usersStore(c *gin.Context) {
+	// ... validate, create
+	h.hub.Reload("users", "users", "stats", "hasMore")
+	h.hub.Publish("users", "user.created", gin.H{"name": u.Name})
+	ginertia.Flash(c, "success", "Created.")
+	ginertia.Redirect(c, "/users")
+}
+```
+
+The user who made the change also receives the event; their page reloads the same props, which is harmless (Inertia merges the responses).
+
+### 18.3 Client
+
+```svelte
+<!-- Pages/Users/Index.svelte -->
+<script>
+  import { router } from '@inertiajs/svelte'
+  import { connectRealtime } from '../../lib/ginertia-realtime.js'
+
+  let { users, stats } = $props()
+
+  $effect(() => {
+    const rt = connectRealtime({
+      router,
+      channels: ['users'],
+      transport: 'sse',                    // 'sse' | 'websocket'
+      reloadOptions: { reset: ['users'] }, // "users" is a ginertia.Merge prop
+    })
+    rt.on('user.created', (ev) => toast(`${ev.data.name} joined`))
+    return () => rt.close()                // closes the stream when leaving the page
+  })
+</script>
+```
+
+Vue (`onMounted` / `onUnmounted`) and React (`useEffect` with a cleanup) work the same way with the `router` from `@inertiajs/vue3` / `@inertiajs/react`.
+
+`connectRealtime(options)`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `router` | — | Inertia router; `router.reload` is called for `reload` events |
+| `channels` | `[]` | Channels to join |
+| `transport` | `'sse'` | `'sse'` or `'websocket'` |
+| `url` | `/realtime/sse`, `/realtime/ws` | Endpoint path, or a full `ws(s)://` URL for WebSocket |
+| `reloadOptions` | `{}` | Extra `router.reload` options. `reset: [...]` lists `Merge` props that must be replaced, not appended |
+| `debounce` | `50` | ms during which reload events are merged into one request |
+| `reloadOnReconnect` | `true` | After a reconnect, reload the page props (events may have been missed) |
+| `reconnectJitter` | `3000` | That reload is delayed by a random 0–N ms, so a server restart with hundreds of open tabs produces a ramp of requests instead of a spike |
+| `onEvent(ev)` | — | Every event |
+| `onStatus(s)` | — | `'connecting'`, `'open'`, `'reconnecting'`, `'closed'` |
+| `onError(e)` | `console.warn` | `{channel, error}`: `forbidden`, `invalid_channel`, `too_many_channels`, refused connection |
+
+Returned object: `on(event, fn)` (`'*'` for all; returns an unsubscribe function), `join(channel)`, `leave(channel)`, `channels`, `close()`.
+
+Behavior:
+- Reload events arriving within `debounce` ms are merged: `Reload("users","users")` + `Reload("users","stats")` → one `router.reload({ only: ['users','stats'] })`.
+- `reset` is applied only to props that are being reloaded. A full reload (`Reload(channel)` with no props, or after a reconnect) reloads everything first and then resets the `reset` props in a second request, because Inertia sends `reset` keys as `only` keys.
+- SSE reconnects natively (2s retry). WebSocket reconnects with exponential backoff (0.5s → 15s, jittered).
+- A refused SSE subscription (403/400/429/503: EventSource gives up on non-200) calls `onError` and is retried slowly (5s → 60s).
+- A WebSocket closed with 1008 (policy: no channel allowed, revoked, flooding) is not reconnected; `onError` is called. A WebSocket is only opened once there is at least one channel.
+
+### 18.4 Choosing a transport
+
+| | SSE | WebSocket |
+|---|---|---|
+| Server | `hub.SSE()` | `hub.WebSocket()` |
+| Client library | none (EventSource) | none |
+| Join/leave channels | reconnects with the new list | in-band messages |
+| Through proxies / corporate networks | best (plain HTTP) | usually fine |
+| Connections per browser | 6 per host on HTTP/1.1 (use HTTP/2) | no limit |
+| Recommended for | reload signals, dashboards, notifications | many channels per page, frequent events |
+
+Both use the same hub, authorization and broker; you can mount both at once.
+
+### 18.5 WebSocket details
+
+- **Origin check:** only same-origin browser connections are accepted (the `Origin` host must equal the request `Host`), blocking cross-site WebSocket hijacking. Behind a reverse proxy keep the `Host` header, or list your public origin in `OriginPatterns`.
+- **Initial channels and caps** are checked before the upgrade: 403 refused channel, 429 `MaxConnectionsPerKey`, 503 `MaxConnections`. More channels can be joined later with messages; a connection with no channel after `JoinTimeout` is closed (1008).
+- **Abuse limits:** client messages max 4 KB and 60 per 10 s; 10 refused subscribes close the connection (1008). `Authorize` therefore runs at most ~10 times per connection for refused channels.
+- **Client → server** (max 4 KB per message; messages only manage subscriptions; send data to the server with normal Inertia requests, where CSRF and validation apply):
+  `{"type":"subscribe","channel":"x"}`, `{"type":"unsubscribe","channel":"x"}`
+- **Server → client:**
+  `{"type":"event","channel":"x","event":"reload","reload":["users"]}`, `{"type":"event","channel":"x","event":"message","data":{...}}`,
+  `{"type":"subscribed","channel":"x"}`, `{"type":"unsubscribed","channel":"x"}`, `{"type":"error","channel":"x","error":"forbidden"}`
+- A client that falls behind is closed with status 1013 (try again later) and reconnects. Every write and ping has a `WriteTimeout`.
+- Each event is JSON-encoded once and the same bytes are written to every connection.
+- Works with Gin 1.10+ (the handler works around coder/websocket's Gin hijack incompatibility).
+
+### 18.6 SSE details
+
+- `GET /realtime/sse?channel=a&channel=b` (or `?channels=a,b`); 400 without channels or with an invalid name, 403 if `Authorize` refuses any channel or the `Origin` is foreign (same rule and `OriginPatterns` as WebSocket), 429 / 503 over the connection caps.
+- Every write has a deadline (`WriteTimeout`): a client that stops reading is dropped within seconds instead of pinning a goroutine and socket buffers.
+- Each event is encoded once (`data: {...}\n\n`) and the same bytes go to every stream.
+- Each event is one message whose `data:` line is the JSON-encoded `Event` (`{"channel","event","data","reload"}`); `: ping` comments every `Heartbeat`.
+- Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`.
+- Cross-origin pages cannot read the stream (no CORS headers are sent), so cookies cannot leak events to another site. Don't add a permissive CORS middleware with credentials to this route.
+
+### 18.7 Multiple instances (Broker)
+
+Without a broker, an event only reaches clients connected to the instance that published it. Implement `Broker` with your pub/sub system:
+
+```go
+type Broker interface {
+	Publish(ctx context.Context, payload []byte) error                  // to every instance, including this one
+	Subscribe(ctx context.Context, deliver func(payload []byte)) error  // block until ctx is done
+}
+```
+
+With a broker, `Publish`/`Reload` encode the event and hand it to the broker; each instance's hub delivers what the broker brings back. If `Subscribe` returns an error, the hub retries with backoff (100ms → 10s) and reports it to `OnError`.
+
+Example with Redis (`github.com/redis/go-redis/v9`; not shipped with ginertia):
+
+```go
+type RedisBroker struct {
+	RDB     *redis.Client
+	Channel string // e.g. "ginertia:realtime"
+}
+
+func (b RedisBroker) Publish(ctx context.Context, p []byte) error {
+	return b.RDB.Publish(ctx, b.Channel, p).Err()
+}
+
+func (b RedisBroker) Subscribe(ctx context.Context, deliver func([]byte)) error {
+	sub := b.RDB.Subscribe(ctx, b.Channel)
+	defer sub.Close()
+	if _, err := sub.Receive(ctx); err != nil { // wait for the subscription
+		return err
+	}
+	ch := sub.Channel()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case m, ok := <-ch:
+			if !ok {
+				return errors.New("redis subscription closed")
+			}
+			deliver([]byte(m.Payload))
+		}
+	}
+}
+
+hub := realtime.New(realtime.Config{Authorize: authorize, Broker: RedisBroker{RDB: rdb, Channel: "ginertia:realtime"}})
+```
+
+### 18.8 Adapter interface (custom transports)
+
+Both built-in transports are built on the public subscription API; use it to add your own (Socket.IO, gRPC streams, WebTransport, ...):
+
+```go
+sub, err := hub.Subscribe(r, "users")   // checks Authorize for each channel
+defer sub.Close()
+sub.Join("user.42")                      // re-checks Authorize with the same request
+sub.Leave("users")
+for {
+	select {
+	case ev := <-sub.Events():          // realtime.Event
+		send(ev)
+	case <-sub.Done():                  // closed: hub shutdown or client too slow (sub.Err())
+		return
+	}
+}
+```
+
+`hub.Stats()` returns open connections and subscribers per channel (useful for metrics).
+
+### 18.9 Deployment
+
+- Go's `http.Server` `WriteTimeout` applies to streams: leave it at 0 (the default with `r.Run`); the handlers set their own per-write deadlines.
+- Connection caps: set `ConnectionKey` to the session's user ID (or IP) and keep `MaxConnections` below what your memory allows (§18.10). With nginx, `limit_conn` per IP is a good extra layer.
+- Nginx:
+
+  ```nginx
+  location /realtime/ {
+      proxy_pass http://127.0.0.1:8080;
+      proxy_http_version 1.1;
+      proxy_set_header Host $host;                 # WebSocket origin check
+      proxy_set_header Upgrade $http_upgrade;      # WebSocket
+      proxy_set_header Connection $connection_upgrade;
+      proxy_buffering off;                         # SSE (also sent as X-Accel-Buffering: no)
+      proxy_read_timeout 1h;
+  }
+  ```
+
+  with `map $http_upgrade $connection_upgrade { default upgrade; '' close; }` in the `http` block.
+- Disable response compression middleware on SSE routes (it buffers the stream).
+- Serve over HTTP/2 if pages use SSE: HTTP/1.1 browsers allow only 6 connections per host, shared by all tabs.
+- Several instances: add a `Broker`. No sticky sessions are needed.
+
+### 18.10 Capacity and performance
+
+Measured with `_bench/realtime` (server pinned to 1 core of a 2 vCPU VM, load client on the other core; every connection subscribed to a shared channel and a per-user channel; 200-byte payload; all events delivered, 0 failures, goroutines back to baseline after disconnect):
+
+| Connections | Transport | RSS idle | RAM per connection | CPU @ 10 events/s | CPU @ 100 events/s | Fan-out latency p50 / p99 @ 10/s |
+|---|---|---|---|---|---|---|
+| 200 | SSE | 19 MB | ~35 KB | 3% of 1 core | — | 2 / 9 ms |
+| 200 | WebSocket | 22 MB | ~51 KB | 4% | — | 2 / 9 ms |
+| 500 | SSE | 29 MB | ~34 KB | 6% | 40% | 4 / 13 ms |
+| 500 | WebSocket | 36 MB | ~49 KB | 8% | 50% | 6 / 20 ms |
+| 2000 | SSE | 77 MB | ~33 KB | 25% | — | 17 / 36 ms |
+| 2000 | WebSocket | 104 MB | ~47 KB | 31% | — | 21 / 72 ms |
+
+"Events/s" are broadcasts to every connection (500 connections × 100/s = 50,000 messages/s). Idle connections cost no CPU (one heartbeat every 25 s). Rules of thumb:
+
+- RAM ≈ 12 MB + 35 KB × SSE connections (50 KB for WebSocket): 500 users fit in under 40 MB.
+- CPU scales with messages delivered (connections × events/s), not with connections. Prefer one `Reload` signal per change over streaming every row.
+- Each connection holds 2 goroutines and one file descriptor: raise `ulimit -n` above your peak connections.
+- The real cost of `Reload` is the partial reloads it triggers (one HTTP request per open page). Group changes (the client merges events within 50 ms) and avoid publishing on hot loops.
+
+### 18.11 Security notes
+
+- `Authorize` runs when a channel is joined, and again every `ReauthorizeInterval` if set. Navigating away from the page (or logout, which redirects) closes the connection. To cut off a user immediately (ban, password change, logout on all devices), call `hub.Disconnect(match)`; the client reconnects and `Authorize` refuses it. Avoid secrets in event payloads: prefer `Reload`, which refetches through your handlers.
+- Never trust the channel name for anything but routing: it comes from the client.
+- Defaults are fail-closed: `New` requires `Authorize`; invalid names are rejected; SSE and WebSocket refuse foreign `Origin`s; at most `MaxChannels` per connection and `MaxConnections` per instance; WebSockets must join a channel within `JoinTimeout`; client messages are capped (4 KB, 60 per 10 s, 10 refused subscribes); every write has a deadline; slow clients are dropped instead of buffering without limit.
+- Denial-of-service checklist: set `ConnectionKey` (user ID) so one account cannot open thousands of streams; keep `Authorize` cheap (it runs per join); put a per-IP `limit_conn` in front for anonymous floods.
+- `security`-style regression tests live in `realtime/attack_test.go` (stalled readers, idle sockets, subscribe floods, connection caps, cross-origin SSE, revoked access).
+
+### 18.12 Tests
+
+```bash
+go test -race ./realtime/...
+# load benchmark (server and client pinned to separate cores):
+go build -o /tmp/rtsrv ./_bench/realtime/server && go build -o /tmp/rtload ./_bench/realtime/load
+python3 _bench/realtime/run.py /tmp/rtsrv /tmp/rtload 200 500 2000
+
+# Browser end-to-end with the example app (Playwright):
+cd example && npm run build && go build -o app .
+python3 e2e/realtime.py sse
+python3 e2e/realtime.py websocket
+```
+
+---
+
+## 19. Wire protocol reference
 
 ### Request headers read by ginertia
 
@@ -1121,6 +1440,7 @@ func (SessionFlash) Write(c *gin.Context, d *ginertia.FlashData) error {
 | `X-Inertia-Error-Bag` | nests `WithErrors` output under this bag name |
 | `X-Inertia-Infinite-Scroll-Merge-Intent` | `prepend` → scroll items go to `prependProps`; otherwise `mergeProps` |
 | `Purpose: prefetch` | do not consume flash data |
+| `Upgrade: websocket` / `Accept: text/event-stream` | stream request (`IsStream`): do not consume flash data |
 | `Referer` | used by `Back` |
 | `X-XSRF-TOKEN` / form `_token` | CSRF token (CSRF middleware) |
 
@@ -1164,9 +1484,9 @@ HeaderMergeIntent      = "X-Inertia-Infinite-Scroll-Merge-Intent"
 
 ---
 
-## 19. Recipes
+## 20. Recipes
 
-### 19.1 Authentication
+### 20.1 Authentication
 
 ```go
 // Share the current user with every page (register after inertia.Middleware()).
@@ -1205,7 +1525,7 @@ app.POST("/logout", logout) // calls ginertia.ClearHistory(c) then Redirect("/lo
 {/if}
 ```
 
-### 19.2 "Load more" with `Merge`
+### 20.2 "Load more" with `Merge`
 
 ```go
 users, hasMore := store.Page(page, 8)
@@ -1220,7 +1540,7 @@ ginertia.Render(c, "Users/Index", gin.H{
 router.reload({ data: { page: page + 1 }, only: ['users', 'page', 'hasMore'] })
 ```
 
-### 19.3 Infinite scroll
+### 20.3 Infinite scroll
 
 ```go
 const perPage = 15
@@ -1255,7 +1575,7 @@ ginertia.Scroll(gin.H{"data": items}, ginertia.ScrollMeta{
 })
 ```
 
-### 19.4 Deferred props
+### 20.4 Deferred props
 
 ```go
 ginertia.Render(c, "Dashboard", gin.H{
@@ -1276,7 +1596,7 @@ ginertia.Render(c, "Dashboard", gin.H{
 </Deferred>
 ```
 
-### 19.5 Partial reloads and polling
+### 20.5 Partial reloads and polling
 
 ```go
 ginertia.Render(c, "Home", gin.H{
@@ -1290,7 +1610,7 @@ router.reload({ only: ['serverTime'] })
 const poll = usePoll(2000, { only: ['serverTime'] })
 ```
 
-### 19.6 Once props
+### 20.6 Once props
 
 ```go
 "countries": ginertia.Once(func() any { return repo.Countries() }).Until(24 * time.Hour),
@@ -1298,7 +1618,7 @@ const poll = usePoll(2000, { only: ['serverTime'] })
 
 The client keeps the value across visits and tells the server via `X-Inertia-Except-Once-Props`; the resolver is skipped until it expires or is explicitly requested with `only`.
 
-### 19.7 External redirect / OAuth
+### 20.7 External redirect / OAuth
 
 ```go
 r.GET("/auth/github", func(c *gin.Context) {
@@ -1306,7 +1626,7 @@ r.GET("/auth/github", func(c *gin.Context) {
 })
 ```
 
-### 19.8 Custom JSON encoder
+### 20.8 Custom JSON encoder
 
 ```go
 import "github.com/bytedance/sonic"
@@ -1316,7 +1636,7 @@ ginertia.Config{Marshal: sonic.Marshal}
 
 HTML payload safety does not depend on the encoder: ginertia replaces every `<` with `\u003c` before embedding the JSON in the `<script>` tag, so encoders that don't escape HTML (such as `sonic.Marshal`) are safe.
 
-### 19.9 Custom error handler
+### 20.9 Custom error handler
 
 ```go
 ginertia.Config{
@@ -1329,13 +1649,13 @@ ginertia.Config{
 
 Don't write `err.Error()` to the response body; it may contain internal details.
 
-### 19.10 Per-page `<title>` without SSR
+### 20.10 Per-page `<title>` without SSR
 
 Either use `<svelte:head><title>…</title></svelte:head>` in components (updates on client navigation), or `ViewData(c, "title", …)` (first load only). Using both is fine.
 
 ---
 
-## 20. Testing your handlers
+## 21. Testing your handlers
 
 ```go
 func TestUsersIndex(t *testing.T) {
@@ -1387,7 +1707,7 @@ python3 example/e2e/e2e_all.py      # full feature run
 
 ---
 
-## 21. Production deployment
+## 22. Production deployment
 
 1. `npm run build` **before** `go build` (embedding `public/` requires the build output to exist).
 2. `go build` with `//go:embed views all:public` and `RootFS`/`Vite.FS` pointing at the embed FS. The `all:` prefix is required so `public/build/.vite/manifest.json` (a dot-directory) is embedded.
@@ -1402,7 +1722,7 @@ Performance reference (from `_bench/`, 2 vCPU VM, mixed traffic): ~9,500 req/s, 
 
 ---
 
-## 22. Security model
+## 23. Security model
 
 Handled by the library (regression tests in `security_test.go`):
 
@@ -1433,7 +1753,7 @@ Your responsibility:
 
 ---
 
-## 23. Limitations
+## 24. Limitations
 
 - **Precognition** (live validation while typing) is not implemented.
 - **Dot notation in `only` / `except`** (`only: ['users.data']`) is not supported; only top-level prop keys are matched.
@@ -1443,7 +1763,7 @@ Your responsibility:
 
 ---
 
-## 24. Troubleshooting
+## 25. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
@@ -1453,6 +1773,10 @@ Your responsibility:
 | Assets 404 in production | missing `r.StaticFS("/build", …)` or `BaseURL` mismatch |
 | No HMR in dev | Vite not running, or Go not started from the directory containing `public/hot` |
 | Production serving dev-server URLs | stale `public/hot` next to the binary; delete it |
+| SSE events arrive in bursts or late | a proxy or compression middleware buffers the stream: `proxy_buffering off` in nginx, no gzip on the SSE route (§18.9) |
+| WebSocket handshake gets 403 behind a proxy | the proxy rewrites `Host`, so the browser's `Origin` no longer matches: keep `Host`, or set `realtime.Config.OriginPatterns` |
+| Realtime events never reach other users with several instances | no `Broker` configured: each instance only knows its own connections (§18.7) |
+| `router.reload` from realtime appends duplicates to a list | the prop is a `ginertia.Merge` prop: pass `reloadOptions: { reset: ['thatProp'] }` to `connectRealtime` |
 | Every navigation does a full reload | version mismatch: different builds across instances, or a changing `VersionFunc` |
 | Flash/errors lost after redirect | `Secret` differs across instances or is unset with multiple instances; data > 4 KB; or the redirect target loaded later than `CookieFlashStore.MaxAge` (server clocks out of sync?) |
 | Production page loads scripts from `localhost:5173` | stale `public/hot`; set `Vite.DisableDev: true` |
@@ -1468,7 +1792,7 @@ Your responsibility:
 
 ---
 
-## 25. Complete exported API
+## 26. Complete exported API
 
 ```go
 // Engine
@@ -1484,6 +1808,7 @@ func (e *Engine) BuildPage(c *gin.Context, component string, props map[string]an
 
 // Request helpers
 func IsInertia(c *gin.Context) bool
+func IsStream(c *gin.Context) bool
 func Render(c *gin.Context, component string, props map[string]any)
 func Share(c *gin.Context, key string, value any)
 func ViewData(c *gin.Context, key string, value any)
@@ -1547,12 +1872,36 @@ type CookieFlashStore struct{ Name string; Secret []byte; Path, Domain string; S
 type CSRFConfig struct{ … }                   // §16
 func CSRF(cfg CSRFConfig) gin.HandlerFunc
 
-// Header constants: §18
+// Header constants: §19
+```
+
+Package `github.com/java1001/ginertia/realtime` (§18):
+
+```go
+func New(cfg Config) *Hub
+type Config struct{ Authorize func(r *http.Request, channel string) bool; Broker Broker; BufferSize, MaxChannels int; Heartbeat, WriteTimeout time.Duration; OriginPatterns []string; OnError func(error); MaxConnections int; ConnectionKey func(*http.Request) string; MaxConnectionsPerKey int; JoinTimeout, ReauthorizeInterval time.Duration }
+func (*Hub) SSE() gin.HandlerFunc
+func (*Hub) WebSocket() gin.HandlerFunc
+func (*Hub) Reload(channel string, props ...string) error
+func (*Hub) Publish(channel, name string, data any) error
+func (*Hub) Send(ev Event) error
+func (*Hub) Subscribe(r *http.Request, channels ...string) (*Subscription, error)
+func (*Hub) Stats() Stats
+func (*Hub) Disconnect(match func(r *http.Request) bool) int
+func (*Hub) Close() error
+type Event struct{ Channel, Name string; Data any; Reload []string }   // JSON: channel, event, data, reload
+type Subscription struct{ … }  // Join(ch) error, Leave(ch), Channels(), Reauthorize() []string, Events() <-chan Event, Done() <-chan struct{}, Err(), Request(), Close()
+type Broker interface{ Publish(ctx, []byte) error; Subscribe(ctx, func([]byte)) error }
+type Stats struct{ Connections int; Channels map[string]int }
+func GinContext(r *http.Request) (*gin.Context, bool)
+func ValidChannel(name string) bool
+const ReloadEvent = "reload"
+var ErrForbidden, ErrInvalidChannel, ErrTooManyChannels, ErrClosed, ErrServerFull, ErrTooManyConnections, ErrRevoked error
 ```
 
 ---
 
-## 26. Integration checklist
+## 27. Integration checklist
 
 Use this list when adding ginertia to an existing Gin app (or when an AI agent scaffolds one):
 
@@ -1568,6 +1917,7 @@ Use this list when adding ginertia to an existing Gin app (or when an AI agent s
 - [ ] Add `json` + `form` tags to input structs so error keys match client form keys.
 - [ ] Map DB models to DTOs before passing them as props.
 - [ ] Logout: `ClearHistory(c)` + client `router.flushAll()` on `clearHistory`.
+- [ ] Optional realtime: `realtime.New` with an `Authorize` that checks the session, mount `hub.SSE()` / `hub.WebSocket()` after auth middleware, call `hub.Reload(...)` after writes, `connectRealtime(...)` in pages with cleanup on unmount, a `Broker` when running several instances.
 - [ ] Production: build assets before `go build`, embed `all:public`, shared secret, HTTPS, same build on every instance.
 - [ ] Production: `Vite{DisableDev: true}`, `Secure: true` on `CSRFConfig` + `CookieFlashStore` behind a TLS proxy, body size limit before `CSRF`.
 - [ ] Redirects to user-supplied URLs go through `IsLocalURL`.

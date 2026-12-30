@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/java1001/ginertia"
+	"github.com/java1001/ginertia/realtime"
 )
 
 //go:embed views all:public
@@ -54,7 +55,35 @@ func main() {
 	r.Use(inertia.Middleware())
 	r.Use(sess.shareUser) // auth.user on every page (null for guests)
 
-	h := &handlers{store: newStore(), posts: newPosts(120), sess: sess}
+	// Realtime: pages subscribe to channels; handlers tell the hub which
+	// props changed and every open tab reloads just those props.
+	// REALTIME=websocket switches the demo from SSE to WebSockets.
+	transport := env("REALTIME", "sse")
+	hub := realtime.New(realtime.Config{
+		Authorize: func(r *http.Request, channel string) bool {
+			c, ok := realtime.GinContext(r)
+			if !ok {
+				return false
+			}
+			_, loggedIn := sess.user(c)
+			return loggedIn && channel == "users"
+		},
+		// At most 10 open streams per logged-in user (tabs, devices).
+		ConnectionKey: func(r *http.Request) string {
+			if c, ok := realtime.GinContext(r); ok {
+				if email, ok := sess.user(c); ok {
+					return email
+				}
+			}
+			return r.RemoteAddr
+		},
+	})
+	defer hub.Close()
+	inertia.Share("realtime", gin.H{"transport": transport})
+	r.GET("/realtime/sse", hub.SSE())
+	r.GET("/realtime/ws", hub.WebSocket())
+
+	h := &handlers{store: newStore(), posts: newPosts(120), sess: sess, hub: hub}
 
 	// Guests
 	r.GET("/login", h.loginForm)
